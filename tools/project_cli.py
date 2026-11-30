@@ -1,16 +1,20 @@
 """Explicit Designer project workflow. All database operations target test_ib only."""
 import argparse
+import contextlib
 import importlib.util
+from itertools import islice
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
 import check_designer
+import config_delta
 import designer_lib as dl
 import lint_dump
 from workflow.resource_lock import base_lease
@@ -22,10 +26,54 @@ def read_config(path):
     path=Path(path).resolve()
     cfg=json.loads(path.read_text(encoding='utf-8-sig'))
     cfg['_project']=str(path.parent)
-    for key in ('dump','work','v8','test_ib','production_ib','release_target','ui_scenario','manager_source'):
+    for key in ('dump','work','v8','test_ib','production_ib','release_target','ui_scenario','manager_source','lint_baseline','edt_cli'):
         if cfg.get(key): cfg[key]=str((path.parent/Path(cfg[key])).resolve())
     cfg.setdefault('work',str(path.parent/'.platform'))
     return cfg
+
+
+def platform_checks(cfg):
+    """Route compiler contexts to the Designer command that actually checks them."""
+    modes = cfg.get('check_modes', ['-ThinClient', '-Server', '-ExternalConnection'])
+    if not isinstance(modes, list) or not modes or not all(
+            isinstance(mode, str) and re.fullmatch(r'-[A-Za-z][A-Za-z0-9]*', mode) for mode in modes):
+        raise ValueError('check_modes must be a nonempty list of Designer context flags')
+    config_only = {'-thickclientmanagedapplication', '-thickclientservermanagedapplication',
+                   '-thickclientserverordinaryapplication', '-externalconnectionserver'}
+    modules, config = [], []
+    for mode in dict.fromkeys(modes):
+        (config if mode.lower() in config_only else modules).append(mode)
+    checks = []
+    if modules:
+        checks.append(('modules', ['/CheckModules', *modules]))
+    if config:
+        checks.append(('config-contexts', ['/CheckConfig', *config]))
+    return checks
+
+
+def project_edt_cli(cfg):
+    if cfg.get('edt_cli'):
+        return Path(cfg['edt_cli'])
+    command = shutil.which('1cedtcli')
+    if command:
+        return Path(command)
+    if os.name == 'nt' and os.environ.get('LOCALAPPDATA'):
+        installations = Path(os.environ['LOCALAPPDATA']) / '1C/1cedtstart/installations'
+        candidates = list(installations.glob('*/1cedt/1cedtcli.exe'))
+        if len(candidates) == 1:
+            return candidates[0]
+    raise ValueError('Set edt_cli in the project profile to the intended 1cedtcli executable')
+
+
+def watch_project(cfg, stop_file, verbose):
+    import edt_watch
+    if not cfg.get('dump') or cfg.get('configuration_kind') in ('extension', 'external'):
+        raise ValueError('edt-watch requires the XML dump of a standalone configuration')
+    for report in edt_watch.watch(Path(cfg['dump']), project_edt_cli(cfg), Path(cfg['work']) / 'edt-watch',
+                                  0.5, cfg.get('timeout', 300), stop_file, {'Configuration error'}):
+        if not verbose:
+            report = {**report, 'errors': report['errors'][:3]}
+        print(json.dumps(report, ensure_ascii=False), flush=True)
 
 
 def doctor(cfg):
@@ -66,12 +114,19 @@ def validate_settings(cfg):
         if not cfg.get(key):raise ValueError('Missing setting: '+key)
     kind=cfg['configuration_kind']
     if kind not in ('own','vendor','extension','external'):raise ValueError('Unsupported configuration kind')
-    if kind=='vendor' and not cfg.get('load_files'):raise ValueError('Vendor configuration requires an explicit delta file list')
+    if kind != 'external':
+        platform_checks(cfg)
+    if kind=='vendor' and (not cfg.get('load_files') or cfg.get('load_files')=='auto'):
+        raise ValueError('Vendor configuration requires an explicit delta file list')
     if kind=='extension' and not cfg.get('extension'):raise ValueError('Extension name is required')
-    for path in cfg.get('load_files',[]):
-        if Path(path).is_absolute() or '..' in Path(path).parts:raise ValueError('Delta path must stay inside dump')
-        if not (Path(cfg['dump'])/path).is_file():raise ValueError('Delta file does not exist: '+path)
+    if 'load_files' in cfg and cfg['load_files']!='auto' and not (isinstance(cfg['load_files'],list) and
+                                    all(isinstance(path,str) for path in cfg['load_files'])):
+        raise ValueError('load_files must be a list of paths relative to dump')
     source=Path(cfg['dump']).resolve();work=Path(cfg['work']).resolve();test=Path(cfg['test_ib']).resolve()
+    if cfg.get('git_base') and cfg.get('load_files') != 'auto':
+        raise ValueError('git_base selects candidate paths for load_files=auto')
+    for path in document_files_list(cfg):
+        config_delta.relative(source, path)
     if work.is_relative_to(source) or test.is_relative_to(source):raise ValueError('Work and test base must be outside source')
     if Path(cfg.get('_project',work.parent)).resolve().is_relative_to(source):raise ValueError('Project JSON must be outside source')
     if cfg.get('production_ib') and test==Path(cfg['production_ib']).resolve():raise ValueError('Test base is the production base')
@@ -91,7 +146,7 @@ def validate_settings(cfg):
 def compare(source,exported):
     def files(path):
         # Bootstrap instructions are protected as inputs but are not 1C deployment files.
-        ancillary={'ConfigDumpInfo.xml','AGENTS.md','.gitignore'}
+        ancillary={'ConfigDumpInfo.xml','AGENTS.md','.gitignore','.accepted'}
         return {p.relative_to(path).as_posix():p for p in path.rglob('*')
                 if p.is_file() and p.relative_to(path).as_posix() not in ancillary}
     a,b=files(Path(source)),files(Path(exported))
@@ -104,6 +159,21 @@ def compare(source,exported):
     return {'errors':errors,'cosmetic':cosmetic,'compared_files':len(a.keys()&b.keys())}
 
 
+class StageError(RuntimeError):
+    def __init__(self, name, artifacts):
+        super().__init__('Stage failed: '+name)
+        self.stage = name
+        self.artifacts = artifacts
+
+
+def external_suffix(folder):
+    roots = [node for path in Path(folder).glob('*.xml') for node in ET.parse(path).getroot()
+             if check_designer.local(node.tag) in ('ExternalDataProcessor', 'ExternalReport')]
+    if len(roots) != 1:
+        raise ValueError('Expected one ExternalDataProcessor or ExternalReport in the source root')
+    return '.erf' if check_designer.local(roots[0].tag) == 'ExternalReport' else '.epf'
+
+
 def execute(cfg,action, *, journal=None, parent=None):
     validate_settings(cfg)
     project=Path(cfg['_project']);source=Path(cfg['dump']);kind=cfg['configuration_kind']
@@ -111,12 +181,16 @@ def execute(cfg,action, *, journal=None, parent=None):
         if not cfg.get('release_target'):raise ValueError('release_target is required')
         target=Path(cfg['release_target'])
         if target.is_relative_to(source) or target.is_relative_to(Path(cfg['test_ib'])):raise ValueError('Unsafe release target')
-        if target.suffix.lower()!=('.epf' if kind=='external' else '.cf'):raise ValueError('Unexpected release extension')
-        for level in cfg.get('required_test_levels',['com','ui']):
-            if level=='com' and not cfg.get('com_test'):raise ValueError('Release requires COM acceptance hook')
-            if level=='ui' and not cfg.get('ui_scenario'):raise ValueError('Release requires UI scenario')
+        if target.suffix.lower()!=(external_suffix(source) if kind=='external' else '.cf'):raise ValueError('Unexpected release extension')
+    if action in ('test', 'release'):
+        levels = cfg.get('required_test_levels', ['com','ui'] if action == 'release' else [])
+        if not isinstance(levels, list) or any(s not in ('com', 'ui') for s in levels):
+            raise ValueError('required_test_levels must be a list of com/ui levels')
+        for level in levels:
+            if level=='com' and not cfg.get('com_test'):raise ValueError(f'{action} requires COM acceptance hook')
+            if level=='ui' and not cfg.get('ui_scenario'):raise ValueError(f'{action} requires UI scenario')
     run=None;status='failed'
-    with project_lock(project,cfg['work']):
+    with project_lock(project,cfg['work']), base_lease(project, cfg['test_ib']):
         owns_journal = journal is None
         if owns_journal:
             journal=timing.create(project,action,scenario='project-'+action,environment=cfg.get('platform_version'),
@@ -128,36 +202,69 @@ def execute(cfg,action, *, journal=None, parent=None):
                     code=run.stage(name,callback)
                     if code:
                         timing.signal(journal, sid, 'warning', 'Проверка вернула код '+str(code))
-                        raise RuntimeError('Stage failed: '+name)
-            stage('structure',lambda:bool(check_designer.check(run.snapshot)))
+                        raise StageError(name, run.folder)
             baseline=cfg.get('lint_baseline') or str(source.parent/'lint_baseline.txt')
-            stage('lint',lambda:lint_dump.lint(str(run.snapshot),baseline))
+            expected = run.snapshot
+            delta = None
+            def static_checks():
+                docs = delta['load_files'] if delta is not None and not cfg.get('validate_documents') else document_files(cfg)
+                report = lint_dump.evaluate(expected, baseline, configuration_kind=kind, document_files=docs)
+                (run.folder/'static.json').write_text(json.dumps(report, ensure_ascii=False), encoding='utf-8')
+                return report['exit_code']
             kw={'user':cfg.get('test_usr',''),'timeout':cfg.get('timeout',300)}
             v8,ib=cfg['v8'],cfg['test_ib']
             def platform(name,args):
                 with base_lease(project,ib):
                     code,text,seconds=dl.designer(v8,ib,args,str(run.folder/(name+'.log')),**kw)
+                if name in ('load','load-update','build') and dl.load_rejections(text):
+                    return code or 1
                 if code or re.search(r'\b(?:Ошибка|Error|Exception|Исключение)(?=\s|:|\()',text,re.I):return code or 1
                 return 0
-            stage('backup',lambda:platform('backup',['/DumpIB "'+str(run.folder/'before.dt')+'"']))
             extension=['-Extension "'+cfg['extension']+'"'] if kind=='extension' else []
+            if kind != 'external' and ('load_files' in cfg or action == 'plan'):
+                base = run.folder/'target-before'
+                base.mkdir()
+                stage('target-before', lambda:platform('target-before',[f'/DumpConfigToFiles "{base}"','-Format Hierarchical']+extension))
+                selection = cfg.get('load_files','auto')
+                if cfg.get('git_base'):
+                    git_names = set(config_delta.git_paths(source, cfg['git_base']))
+                    selection = sorted(git_names & (config_delta.names(base) | config_delta.names(run.snapshot)))
+                    config_delta.verify_git_base(source, cfg['git_base'], base, selection)
+                delta = config_delta.plan(run.snapshot, base, selection)
+                (run.folder/'delta.json').write_text(json.dumps(delta, ensure_ascii=False,indent=2), encoding='utf-8')
+                if action == 'plan':
+                    status='ok'
+                    return {'status':status, 'target':ib, **delta, 'artifacts':str(run.folder)}
+                expected = run.folder/'scoped'
+                config_delta.overlay(base, run.snapshot, expected, delta)
+                run.seal(expected)
+            elif action=='plan':
+                raise ValueError('External reports and processors are built as a single artifact')
+            stage('static', static_checks)
+            stage('backup',lambda:platform('backup',['/DumpIB "'+str(run.folder/'before.dt')+'"']))
             if kind=='external':
                 roots=[p for p in run.snapshot.glob('*.xml') if check_designer.local(ET.parse(p).getroot().tag)=='MetaDataObject']
-                artifact=run.folder/'processor.epf'
+                artifact=run.folder/('external'+external_suffix(run.snapshot))
                 stage('build',lambda:platform('build',['/LoadExternalDataProcessorOrReportFromFiles "'+str(roots[0])+'" "'+str(artifact)+'"']))
             else:
-                args=['/LoadConfigFromFiles "'+str(run.snapshot)+'"']+extension
-                if kind=='vendor':
-                    names=list(dict.fromkeys(['Configuration.xml']+cfg['load_files']))
-                    listing=run.folder/'delta.txt';listing.write_text('\n'.join(str(run.snapshot/n) for n in names),encoding='utf-8-sig')
+                args=['/LoadConfigFromFiles "'+str(expected)+'"']+extension
+                if delta is not None:
+                    listing=run.folder/'delta.txt'
+                    config_delta.write_list(expected, delta['load_files'], listing)
                     args+=['-listFile "'+str(listing)+'"']
-                stage('load',lambda:platform('load',args))
-                stage('update',lambda:platform('update',['/UpdateDBCfg']+extension))
-                stage('modules',lambda:platform('modules',['/CheckModules']+cfg.get('check_modes',['-ThinClient','-Server','-ExternalConnection'])+extension))
+                has_changes = delta is None or bool(delta['load_files'])
+                if kind == 'own' and has_changes:
+                    stage('load-update',lambda:platform('load-update',args+['/UpdateDBCfg']))
+                elif has_changes:
+                    stage('load',lambda:platform('load',args))
+                if kind != 'own' or not has_changes:
+                    stage('update',lambda:platform('update',['/UpdateDBCfg']+extension))
+                for name, flags in platform_checks(cfg):
+                    stage(name, lambda name=name, flags=flags: platform(name, flags+extension))
             exported=run.folder/'exported';exported.mkdir()
             dump_args=['/DumpExternalDataProcessorOrReportToFiles "'+str(exported)+'" "'+str(artifact)+'"'] if kind=='external' else ['/DumpConfigToFiles "'+str(exported)+'"','-Format Hierarchical']+extension
             stage('dump',lambda:platform('dump',dump_args))
-            comparison=compare(run.snapshot,exported)
+            comparison=compare(expected,exported)
             (run.folder/'comparison.json').write_text(json.dumps(comparison,ensure_ascii=False,indent=2),encoding='utf-8')
             stage('compare',lambda:bool(comparison['errors']))
             if action in ('test','release'):
@@ -174,11 +281,13 @@ def execute(cfg,action, *, journal=None, parent=None):
                     stage('com',com)
                 if cfg.get('ui_scenario'):
                     import ui_test
-                    # Child runner owns the base lease; parent does not hold it here.
                     options={}
                     if cfg.get('manager_source'):options['manager']=cfg['manager_source']
-                    stage('ui',lambda:ui_test.run(cfg['ui_scenario'],ib,str(Path(v8).parent),user=cfg.get('test_usr',''),
-                        work=str(run.folder/'ui'),port=cfg.get('ui_port',48133),printwindow=cfg.get('ui_printwindow',False),**options))
+                    def ui():
+                        with (run.folder/'ui.log').open('w', encoding='utf-8') as log, contextlib.redirect_stdout(log):
+                            return ui_test.run(cfg['ui_scenario'],ib,str(Path(v8).parent),user=cfg.get('test_usr',''),
+                                work=str(run.folder/'ui'),port=cfg.get('ui_port',48133),printwindow=cfg.get('ui_printwindow',False),**options)
+                    stage('ui', ui)
             if action=='release':
                 if kind!='external':
                     artifact=run.folder/'release.cf'
@@ -196,29 +305,63 @@ def execute(cfg,action, *, journal=None, parent=None):
                 if owns_journal:timing.finish(journal,status)
 
 
+def document_files_list(cfg):
+    files = cfg.get('load_files', [])
+    return files if isinstance(files, list) else []
+
+
+def document_files(cfg):
+    if cfg.get('validate_documents'):
+        return None
+    return document_files_list(cfg)
+
+
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['doctor','lint','check','test','release'])
+    p.add_argument('action',choices=['doctor','lint','preflight','edt-watch','plan','check','test','release'])
     p.add_argument('--config',required=True,type=Path)
     p.add_argument('--journal', type=Path, help='Existing task journal to join')
     p.add_argument('--parent', help='Active parent stage in that journal')
     p.add_argument('--after', help='Finished predecessor in that journal')
+    p.add_argument('--cache-dir', type=Path, help='Optional offline preflight BSL cache, outside dump')
+    p.add_argument('--stop-file', type=Path, help='Stop edt-watch when this file is created')
+    p.add_argument('--verbose', action='store_true', help='Pretty-print full JSON diagnostics')
     args=p.parse_args()
     if not args.journal and (args.parent or args.after):
         p.error('--parent and --after require --journal')
+    if args.cache_dir and args.action != 'preflight':
+        p.error('--cache-dir applies only to preflight')
+    if args.stop_file and args.action != 'edt-watch':
+        p.error('--stop-file applies only to edt-watch')
+    if args.journal and args.action == 'edt-watch':
+        p.error('edt-watch reports each revision separately, without a task journal')
     scope = None
     outcome = 'failed'
     try:
         cfg=read_config(args.config)
+        if args.action == 'edt-watch':
+            try:
+                watch_project(cfg, args.stop_file, args.verbose)
+            except KeyboardInterrupt:
+                pass
+            return 0
         if args.journal:
             folder = Path(cfg['_project']) / '.platform' / 'task-timings'
             if args.journal.resolve().parent != folder.resolve():
                 raise ValueError('Use the task timing journal of this project')
-            node = {'lint':'platform.lint', 'doctor':'analysis.doctor',
+            node = {'lint':'platform.lint', 'preflight':'platform.lint', 'plan':'analysis.doctor','doctor':'analysis.doctor',
                     'release':'release', 'test':'evidence', 'check':'platform'}[args.action]
             scope = timing.begin(args.journal, args.action, args.parent, node=node, after=args.after)
         if args.action=='doctor':result=doctor(cfg)
+        elif args.action=='preflight':
+            if not cfg.get('dump'):
+                raise ValueError('Missing setting: dump')
+            result=lint_dump.evaluate(cfg['dump'], cfg.get('lint_baseline'), cache_dir=args.cache_dir,
+                                      configuration_kind=cfg.get('configuration_kind'), document_files=document_files(cfg))
+            outcome = 'failed' if result['exit_code'] else 'ok'
+            print(json.dumps(result, ensure_ascii=False, indent=2 if args.verbose else None))
+            return result['exit_code']
         elif args.action=='lint':
             code = lint_dump.lint(cfg['dump'],cfg.get('lint_baseline'))
             outcome = 'failed' if code else 'ok'
@@ -227,9 +370,22 @@ def main():
             return code
         else:result=execute(cfg,args.action,journal=args.journal,parent=scope)
         outcome = 'ok'
-        print(json.dumps(result,ensure_ascii=False,indent=2));return 0
+        print(json.dumps(result,ensure_ascii=False,indent=2 if args.verbose else None));return 0
+    except StageError as exc:
+        details = {'status':'failed', 'error':str(exc), 'artifacts':str(exc.artifacts)}
+        if exc.stage == 'static':
+            details['errors'] = json.loads((exc.artifacts/'static.json').read_text(encoding='utf-8'))['errors']
+        elif exc.stage in ('load','load-update','build','modules', 'config-contexts'):
+            log = exc.artifacts / (exc.stage + '.log')
+            if log.is_file():
+                details['log'] = str(log)
+                with log.open(encoding='utf-8-sig', errors='replace') as stream:
+                    details['diagnostics'] = [line.rstrip() for line in islice(stream, 6)]
+        print(json.dumps(details, ensure_ascii=False), file=sys.stderr);return 1
     except (OSError,ValueError,RuntimeError,ET.ParseError) as exc:
-        print('ERROR: '+str(exc),file=sys.stderr);return 1
+        code = 2 if args.action in ('preflight', 'edt-watch') else 1
+        print(json.dumps({'status':'failed', 'exit_code':code, 'error':str(exc)},ensure_ascii=False),file=sys.stderr)
+        return code
     finally:
         if scope: timing.end(args.journal, scope, outcome)
 if __name__=='__main__':sys.exit(main())

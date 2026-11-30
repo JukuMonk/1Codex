@@ -11,10 +11,15 @@ def local(tag):
 
 
 def check(path, require_root=True):
+    return inspect_dump(path, require_root)[1]
+
+
+def inspect_dump(path, require_root=True):
+    """Return the checked file inventory and structural diagnostics in one walk."""
     root = Path(path)
-    if not root.is_dir(): return ['Input directory does not exist: ' + str(root)]
+    if not root.is_dir(): return [], ['Input directory does not exist: ' + str(root)]
     files = sorted(p for p in root.rglob('*') if p.is_file() and p.suffix.lower() in ('.xml', '.bsl'))
-    if not files: return ['No XML or BSL files in input']
+    if not files: return [], ['No XML or BSL files in input']
     problems, parsed = [], {}
     for file in files:
         if file.suffix.lower() != '.xml': continue
@@ -23,7 +28,8 @@ def check(path, require_root=True):
             raw = file.read_bytes()
             if b'<!DOCTYPE' in raw.upper(): raise ValueError('DTD is not supported')
             element = ET.fromstring(raw)
-            parsed[file] = element
+            if file.parent == root:
+                parsed[file] = element
         except (ValueError, ET.ParseError) as exc:
             problems.append(f'{relative}: invalid XML: {exc}')
             continue
@@ -61,7 +67,7 @@ def check(path, require_root=True):
                 if local(child.tag) == 'Form' and child.text:
                     for relative in (f'{name}/Forms/{child.text}.xml', f'{name}/Forms/{child.text}/Ext/Form.xml'):
                         if not (root/relative).is_file(): problems.append('Missing external form resource: ' + relative)
-    return problems
+    return files, problems
 
 
 def main():

@@ -58,6 +58,7 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--include-worktree', action='store_true', help='Include uncommitted files in a local review build')
     parser.add_argument('--version', help='Override package version for a CI release')
+    parser.add_argument('--verbose', action='store_true', help='Also print the complete validation report')
     args = parser.parse_args()
     output = args.output.resolve()
     if output == ROOT or ROOT in output.parents:
@@ -102,12 +103,11 @@ def main():
             dst.write_bytes(src.read_bytes())
         entry = skill / 'SKILL.md'
         body = entry.read_text(encoding='utf-8-sig')
-        marker = '# Разработка 1С в Codex без EDT'
+        marker = '# Разработка 1С в Codex\n'
         assert marker in body
-        body = body.replace(marker, '# Разработка 1С в ChatGPT и Codex без EDT\n\n'
-            'Сначала прочитать [правила среды ChatGPT](knowledge/chatgpt.md). '
-            'Они уточняют доступность инструментов в текущем чате; затем применять '
-            'рабочий цикл и материалы ниже.', 1)
+        body = body.replace(marker, '# Разработка 1С в ChatGPT и Codex\n\n'
+            'Доступные режимы и ограничения среды описаны в [справке ChatGPT](knowledge/chatgpt.md). '
+            'Выбирай проверки по доступной среде и требованиям проекта.', 1)
         entry.write_text(body, encoding='utf-8', newline='\n')
         readme = skill / 'README.md'
         readme.write_text(f'# Навык 1Codex\n\nНабор содержит {case_count} кейсов.\n\nИнструкция установки — [README пакета](../../README.md).\n'
@@ -180,7 +180,9 @@ def main():
                 'sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}
     json_write(output / 'validation.json', report)
     (output / 'Инструкция.md').write_bytes((TEMPLATES / 'README.md').read_bytes())
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    summary = {'status': 'PASS', 'version': version, 'archives': list(report['archives']),
+               'validation': str(output/'validation.json')}
+    print(json.dumps(report if args.verbose else summary, ensure_ascii=False, indent=2 if args.verbose else None))
 
 
 if __name__ == '__main__':
