@@ -1683,19 +1683,54 @@ def designer(v8, ib, args, log, user='Администратор', pwd='', timeo
     return r.returncode, txt, time.time() - t0
 
 
+def load_rejections(text):
+    """Some Designer versions report rejected metadata with a zero process exit code."""
+    # db-load-xml / find_silent_rejections, MIT; attribution in tools/vendor/shirokov/LICENSE.
+    fragments = ('Неверное свойство объекта метаданных', 'не входит в состав объекта метаданных',
+                 'Неизвестное имя типа', 'Неизвестный объект метаданных',
+                 'Ни один из документов не является регистратором для регистра',
+                 'Неверное значение перечисления', 'не может быть приведен к типу',
+                 'Для работы с конфигурацией необходима версия платформы не меньше')
+    return [line.strip() for line in text.splitlines() if any(f in line for f in fragments)]
+
+
 def load_files(v8, ib, dump, files, log, extension=None, **kw):
-    """Частичная загрузка: files — пути относительно dump. Configuration.xml добавляется
-    сам (без него новые объекты не видны, deployment.md §6). Полную загрузку XML не делать:
-    ломает ключи защиты вендоров (1С-Рарус, СЛК) — ЛОВУШКИ МВМ."""
-    files = list(dict.fromkeys(['Configuration.xml'] + [f.replace('/', os.sep) for f in files]))
-    lst = log + '.files.txt'
-    with io.open(lst, 'w', encoding='utf-8-sig') as f:
-        f.write('\n'.join(os.path.join(dump, x) for x in files))
-    args = ['/LoadConfigFromFiles "%s"' % dump, '-listFile "%s"' % lst]
-    if extension:
-        args.append('-Extension "%s"' % extension)
-    args.append('-updateConfigDumpInfo')
-    return designer(v8, ib, args, log, **kw)
+    """Load explicitly selected files, scoping metadata owners to the actual target tree."""
+    from pathlib import Path
+    import tempfile
+    import config_delta
+    root = Path(dump).resolve()
+    files = list(dict.fromkeys(config_delta.relative(root, str(f)) for f in files))
+    lst = str(log) + '.files.txt'
+    ext = ['-Extension "%s"' % extension] if extension else []
+    started = time.monotonic()
+    if not files:
+        return 0, 'Пустая дельта', 0.0
+    def load(folder, selected):
+        config_delta.write_list(folder, selected, lst)
+        rc, details, seconds = designer(v8, ib, [f'/LoadConfigFromFiles "{folder}"', f'-listFile "{lst}"',
+                                       *ext, '-updateConfigDumpInfo'], log, **kw)
+        return rc or int(bool(load_rejections(details))), details, seconds
+    if all(Path(f).suffix.lower() == '.bsl' and (root/f).is_file() for f in files):
+        return load(root, files)
+    with tempfile.TemporaryDirectory(prefix='1codex-delta-') as work:
+        base = Path(work)/'before'
+        base.mkdir()
+        code, msg, elapsed = designer(v8, ib, [f'/DumpConfigToFiles "{base}"','-Format Hierarchical',*ext],
+                                      str(log)+'.before.log', **kw)
+        if code:
+            return code, msg, elapsed
+        plan = config_delta.plan(root, base, files)
+        if not plan['load_files']:
+            return 0, 'Дельта уже применена', time.monotonic()-started
+        scoped = Path(work)/'scoped'
+        config_delta.overlay(base, root, scoped, plan)
+        from check_designer import check
+        errors = check(scoped)
+        if errors:
+            raise ValueError('\n'.join(errors))
+        code, msg, _ = load(scoped, plan['load_files'])
+        return code, msg, time.monotonic()-started
 
 
 def update_db(v8, ib, log, extension=None, **kw):
@@ -1892,20 +1927,49 @@ def form_item_event(text, name, tag, event, handler):
 
 def form_hide(text, name, tag='InputField'):
     """Set a direct Visible property without altering other element contents."""
-    from xml_spans import named
-    node = named(text, tag, name)
+    return form_hide_many(text, [name], tag)
+
+
+def form_hide_many(text, names, tag='InputField'):
+    """Hide named elements in one parse. Unknown or ambiguous fields fail the batch."""
+    from xml_spans import parse
+    targets = {name: [] for name in names}
+    if not targets:
+        return text
+    for node in parse(text):
+        name = node.attrs.get('name')
+        if node.tag == tag and name in targets:
+            targets[name].append(node)
+    edits = []
+    for name, matches in targets.items():
+        if len(matches) != 1:
+            raise ValueError(f'Expected one {tag} named {name}, found {len(matches)}')
+        edits.append(_hidden_property(text, matches[0], name))
+    pieces = []
+    cursor = 0
+    for start, end, replacement in sorted(edits):
+        if start < cursor:
+            raise ValueError('Overlapping Visible properties')
+        pieces.extend((text[cursor:start], replacement))
+        cursor = end
+    pieces.append(text[cursor:])
+    return ''.join(pieces)
+
+
+def _hidden_property(text, node, name):
     visible = [c for c in node.children if c.tag == 'Visible']
     if len(visible) > 1:
         raise ValueError('Duplicate Visible on ' + name)
     if visible:
         c = visible[0]
-        return text[:c.start] + '<Visible>false</Visible>' + text[c.end:]
+        return c.start, c.end, '<Visible>false</Visible>'
     if text[node.start:node.open_end].rstrip().endswith('/>'):
         raise ValueError('Cannot insert property into self-closing field: ' + name)
     data = [c for c in node.children if c.tag == 'DataPath']
     at = data[0].end if data else node.open_end
-    indent = line_indent(text, node.start) + '\t'
-    return text[:at] + '\n' + indent + '<Visible>false</Visible>' + text[at:]
+    # Compact XML may have sibling tags before this node on the same line.
+    indent = re.match(r'[ \t]*', line_indent(text, node.start)).group() + '\t'
+    return at, at, '\n' + indent + '<Visible>false</Visible>'
 
 
 ITEM_TAGS = ('InputField', 'UsualGroup', 'LabelField', 'CheckBoxField', 'Table', 'Pages', 'LabelDecoration', 'Button')

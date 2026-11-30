@@ -56,7 +56,13 @@ def parse(text):
     parser.Parse(data, True)
     # Expat reports UTF-8 byte offsets; callers splice Python Unicode strings.
     offsets = {v for n in nodes for v in (n.start, n.open_end, n.close_start, n.end)}
-    positions = {v: len(data[:v].decode('utf-8')) for v in offsets}
+    # Each byte is decoded at most once, including Cyrillic and non-BMP text.
+    positions = {}
+    previous = chars = 0
+    for offset in sorted(offsets):
+        chars += len(data[previous:offset].decode('utf-8'))
+        positions[offset] = chars
+        previous = offset
     for n in nodes:
         n.start, n.open_end, n.close_start, n.end = (positions[v] for v in (n.start, n.open_end, n.close_start, n.end))
     return nodes

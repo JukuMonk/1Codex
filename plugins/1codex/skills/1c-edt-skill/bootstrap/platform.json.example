@@ -6,6 +6,8 @@
   "platform_version": null,
   "compatibility_mode": null,
   "v8": null,
+  "edt_cli": null,
+  "check_modes": ["-ThinClient", "-Server", "-ExternalConnection"],
   "dump": null,
   "work": null,
   "prefix": null,

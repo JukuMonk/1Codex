@@ -24,6 +24,8 @@ class ResourceTests(unittest.TestCase):
             with base_lease(temp, db), base_lease(temp, db), base_lease(temp, Path(temp)/'other'):
                 blocked = subprocess.run([sys.executable, '-c', code, str(TOOLS), temp, str(db)], capture_output=True)
                 self.assertNotEqual(blocked.returncode, 0)
+                other_project = subprocess.run([sys.executable, '-c', code, str(TOOLS), str(Path(temp)/'second-project'), str(db)], capture_output=True)
+                self.assertNotEqual(other_project.returncode, 0)
             acquired = subprocess.run([sys.executable, '-c', code, str(TOOLS), temp, str(db)], capture_output=True)
             self.assertEqual(acquired.returncode, 0)
 

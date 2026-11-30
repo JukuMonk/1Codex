@@ -231,6 +231,7 @@ def designer_main(root, tools_dir, prefix, name=None, v8=None, ib=None):
                 'configuration_name': cfg_name, 'metadata_version': version,
                 'compatibility_mode': props.findtext('{*}CompatibilityMode'),
                 'v8': os.path.abspath(v8) if v8 else None, 'dump': root,
+                'edt_cli': None, 'check_modes': ['-ThinClient', '-Server', '-ExternalConnection'],
                 'work': os.path.join(tools_dir, '.platform'), 'prefix': prefix,
                 'test_ib': os.path.abspath(ib) if ib else None,
                 'ib': 'File="%s";' % os.path.abspath(ib) if ib else None,

@@ -1,3 +1,7 @@
 # Optional UI and COM dependencies; offline checks use only the standard library.
 pywin32>=306; sys_platform == 'win32'
 Pillow>=10
+# XML editing and batch document validation from the bundled Codex Python tools.
+lxml>=4.9
+# Optional for upstream web server management commands.
+psutil>=5.9

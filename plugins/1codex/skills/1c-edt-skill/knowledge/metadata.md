@@ -1,4 +1,4 @@
-> Codex: текущий проект работает без EDT; порядок выполнения — `knowledge/codex.md`.
+> В Codex исходники ведутся в XML Конфигуратора. Режим диагностики описан в `knowledge/codex.md`.
 > Указания EDT/Claude ниже относятся к исходным проектам; для XML Конфигуратора
 > применять `knowledge/designer-format.md` и `knowledge/validation.md`.
 
