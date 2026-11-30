@@ -1,7 +1,9 @@
 """Produce a Git-ready marketplace tree from the single source skill."""
 import argparse
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +24,11 @@ with tempfile.TemporaryDirectory(prefix='1codex-release-') as temp:
     with zipfile.ZipFile(Path(temp)/f'1Codex-local-{args.version}.zip') as archive:
         archive.extractall(target)
     (target/'validation.json').write_bytes((Path(temp)/'validation.json').read_bytes())
+    if archive_dir := os.environ.get('ONECODEX_RELEASE_ARCHIVES'):
+        destination = Path(archive_dir)
+        destination.mkdir(parents=True, exist_ok=True)
+        for archive in Path(temp).glob('*.zip'):
+            shutil.copyfile(archive, destination/archive.name)
 for name in ('Install-1Codex.ps1', 'Update-1Codex.ps1'):
     (target/name).write_bytes((ROOT/'distribution'/name).read_bytes())
 (target/'README.md').write_bytes((ROOT/'docs/INSTALL.md').read_bytes())

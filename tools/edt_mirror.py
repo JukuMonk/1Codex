@@ -39,6 +39,8 @@ def module_bytes(raw):
 
 class Mirror:
     def __init__(self, work, source, cli):
+        # A Windows temporary directory can have both a short and a long path.
+        work, source, cli = (Path(path).resolve() for path in (work, source, cli))
         project = hashlib.sha256(os.path.normcase(str(source)).encode()).hexdigest()[:24]
         self.folder = work/('.edt-mirror-'+project)
         self.state_file = self.folder/'state.json'

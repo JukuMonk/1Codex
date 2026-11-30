@@ -30,7 +30,7 @@ class MirrorTests(unittest.TestCase):
         self.mod.parent.mkdir(parents=True)
         self.mod.write_bytes(b'\xef\xbb\xbf' + b'original\r\n')
         (self.source/'Configuration.xml').write_text('<meta/>')
-        self.mirror = Mirror(self.work, self.source, self.cli)
+        self.mirror = Mirror(self.work, self.source/'..'/'source', self.cli)
         self.workspace = self.mirror.create()
         (self.workspace/'.metadata').mkdir()
         self.project = self.workspace/'Audit'
@@ -80,5 +80,6 @@ class MirrorTests(unittest.TestCase):
             run.return_value.returncode = 0
             result = edt_validate.validate(self.cli,self.source,self.work,reuse_project=True)
         self.assertEqual(result['exit_code'],2)
+        self.assertEqual(result['route'], 'reuse-project')
         self.assertFalse(self.mirror.state_file.exists())
         self.assertFalse((Path(result['artifacts'])/'markers.tsv').exists())
