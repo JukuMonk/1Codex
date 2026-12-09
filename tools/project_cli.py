@@ -1,8 +1,6 @@
 """Explicit Designer project workflow. All database operations target test_ib only."""
 import argparse
-import contextlib
 import importlib.util
-from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -15,6 +13,8 @@ import xml.etree.ElementTree as ET
 
 import check_designer
 import config_delta
+import designer_diagnostics
+import project_tests
 import designer_lib as dl
 import lint_dump
 from workflow.resource_lock import base_lease
@@ -186,9 +186,11 @@ def execute(cfg,action, *, journal=None, parent=None):
         levels = cfg.get('required_test_levels', ['com','ui'] if action == 'release' else [])
         if not isinstance(levels, list) or any(s not in ('com', 'ui') for s in levels):
             raise ValueError('required_test_levels must be a list of com/ui levels')
+        tests = project_tests.cases(cfg)
         for level in levels:
-            if level=='com' and not cfg.get('com_test'):raise ValueError(f'{action} requires COM acceptance hook')
-            if level=='ui' and not cfg.get('ui_scenario'):raise ValueError(f'{action} requires UI scenario')
+            if not any(case.kind == level for case in tests):
+                required = 'UI scenario' if level == 'ui' else 'COM acceptance hook'
+                raise ValueError(f'{action} requires {required}')
     run=None;status='failed'
     with project_lock(project,cfg['work']), base_lease(project, cfg['test_ib']):
         owns_journal = journal is None
@@ -268,26 +270,33 @@ def execute(cfg,action, *, journal=None, parent=None):
             (run.folder/'comparison.json').write_text(json.dumps(comparison,ensure_ascii=False,indent=2),encoding='utf-8')
             stage('compare',lambda:bool(comparison['errors']))
             if action in ('test','release'):
-                if cfg.get('com_test'):
-                    hook=project/cfg['com_test']
-                    def com():
-                        # Hook receives only explicit test-base and artifact environment.
-                        r=subprocess.run([sys.executable,str(hook)],env={**os.environ,'ONECODEX_TEST_IB':ib,
-                            'ONECODEX_COM_PROGID':cfg.get('com') or 'V83.COMConnector',
-                            'ONECODEX_ARTIFACT':str(artifact) if kind=='external' else '', 'PYTHONUTF8':'1'},
-                            capture_output=True,text=True,encoding='utf-8',timeout=cfg.get('timeout',300))
-                        (run.folder/'com.log').write_text(r.stdout+'\n'+r.stderr,encoding='utf-8')
-                        return r.returncode
-                    stage('com',com)
-                if cfg.get('ui_scenario'):
-                    import ui_test
-                    options={}
-                    if cfg.get('manager_source'):options['manager']=cfg['manager_source']
-                    def ui():
-                        with (run.folder/'ui.log').open('w', encoding='utf-8') as log, contextlib.redirect_stdout(log):
-                            return ui_test.run(cfg['ui_scenario'],ib,str(Path(v8).parent),user=cfg.get('test_usr',''),
-                                work=str(run.folder/'ui'),port=cfg.get('ui_port',48133),printwindow=cfg.get('ui_printwindow',False),**options)
-                    stage('ui', ui)
+                test_artifact = artifact if kind == 'external' else None
+                for case in tests:
+                    fixture = run.folder / 'pre-test.1CD'
+                    fixture_hash = None
+                    keep_fixture = False
+                    if cfg.get('retry_tests') is True:
+                        try:
+                            context = project_tests.retry_context(cfg, case)
+                            fixture_hash = project_tests.database_image(Path(ib), fixture)
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            run.record['retry_unavailable'] = str(exc)
+                    try:
+                        stage(case.name, lambda: project_tests.run_case(cfg, case, ib, run.folder, test_artifact))
+                    except StageError as exc:
+                        if fixture_hash:
+                            try:
+                                project_tests.record_failure(cfg, run, case, fixture_hash, context, test_artifact)
+                                keep_fixture = True
+                                exc.retry_id = run.id
+                            except (OSError, ValueError, RuntimeError) as reason:
+                                run.record['retry_unavailable'] = str(reason)
+                        if not keep_fixture and run.record.get('retry_unavailable'):
+                            exc.retry_unavailable = run.record['retry_unavailable']
+                        raise
+                    finally:
+                        if not keep_fixture:
+                            fixture.unlink(missing_ok=True)
             if action=='release':
                 if kind!='external':
                     artifact=run.folder/'release.cf'
@@ -319,7 +328,7 @@ def document_files(cfg):
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['doctor','lint','preflight','edt-watch','plan','check','test','release'])
+    p.add_argument('action',choices=['doctor','lint','preflight','edt-watch','plan','check','test','release','diagnose'])
     p.add_argument('--config',required=True,type=Path)
     p.add_argument('--journal', type=Path, help='Existing task journal to join')
     p.add_argument('--parent', help='Active parent stage in that journal')
@@ -327,7 +336,17 @@ def main():
     p.add_argument('--cache-dir', type=Path, help='Optional offline preflight BSL cache, outside dump')
     p.add_argument('--stop-file', type=Path, help='Stop edt-watch when this file is created')
     p.add_argument('--verbose', action='store_true', help='Pretty-print full JSON diagnostics')
+    p.add_argument('--retry-failed', metavar='RUN_ID', help='Repeat only the recorded failed test on its isolated fixture')
+    p.add_argument('--log', type=Path, help='Existing Designer /Out log for diagnose')
+    p.add_argument('--stage', choices=['load','load-update','modules','config-contexts','update','build'],
+                   help='Native operation which produced the diagnostic')
     args=p.parse_args()
+    if args.retry_failed and args.action != 'test':
+        p.error('--retry-failed applies only to test')
+    if args.action == 'diagnose' and (not args.log or not args.stage):
+        p.error('diagnose requires --log and --stage')
+    if args.action != 'diagnose' and (args.log or args.stage):
+        p.error('--log and --stage apply only to diagnose')
     if not args.journal and (args.parent or args.after):
         p.error('--parent and --after require --journal')
     if args.cache_dir and args.action != 'preflight':
@@ -350,10 +369,19 @@ def main():
             folder = Path(cfg['_project']) / '.platform' / 'task-timings'
             if args.journal.resolve().parent != folder.resolve():
                 raise ValueError('Use the task timing journal of this project')
-            node = {'lint':'platform.lint', 'preflight':'platform.lint', 'plan':'analysis.doctor','doctor':'analysis.doctor',
+            node = {'diagnose':'analysis.doctor','lint':'platform.lint', 'preflight':'platform.lint', 'plan':'analysis.doctor','doctor':'analysis.doctor',
                     'release':'release', 'test':'evidence', 'check':'platform'}[args.action]
             scope = timing.begin(args.journal, args.action, args.parent, node=node, after=args.after)
-        if args.action=='doctor':result=doctor(cfg)
+        if args.action == 'diagnose':
+            result = designer_diagnostics.diagnose(args.log, args.stage, cfg.get('configuration_kind'))
+        elif args.retry_failed:
+            validate_settings(cfg)
+            with project_lock(cfg['_project'], cfg['work']), base_lease(cfg['_project'], cfg['test_ib']):
+                result = project_tests.retry(cfg, args.retry_failed)
+            outcome = result['status']
+            print(json.dumps(result, ensure_ascii=False))
+            return result['exit_code']
+        elif args.action=='doctor':result=doctor(cfg)
         elif args.action=='preflight':
             if not cfg.get('dump'):
                 raise ValueError('Missing setting: dump')
@@ -375,12 +403,19 @@ def main():
         details = {'status':'failed', 'error':str(exc), 'artifacts':str(exc.artifacts)}
         if exc.stage == 'static':
             details['errors'] = json.loads((exc.artifacts/'static.json').read_text(encoding='utf-8'))['errors']
-        elif exc.stage in ('load','load-update','build','modules', 'config-contexts'):
+        else:
             log = exc.artifacts / (exc.stage + '.log')
             if log.is_file():
-                details['log'] = str(log)
-                with log.open(encoding='utf-8-sig', errors='replace') as stream:
-                    details['diagnostics'] = [line.rstrip() for line in islice(stream, 6)]
+                if exc.stage in ('load','load-update','build','modules','config-contexts','update'):
+                    details.update(designer_diagnostics.diagnose(log, exc.stage, cfg.get('configuration_kind')))
+                else:
+                    details['log'] = str(log)
+            details['stage'] = exc.stage
+        if getattr(exc, 'retry_id', None):
+            details['retry_run_id'] = exc.retry_id
+            details['next_action'] = 'После исправления теста: test --config <профиль> --retry-failed ' + exc.retry_id
+        elif getattr(exc, 'retry_unavailable', None):
+            details['retry_unavailable'] = exc.retry_unavailable
         print(json.dumps(details, ensure_ascii=False), file=sys.stderr);return 1
     except (OSError,ValueError,RuntimeError,ET.ParseError) as exc:
         code = 2 if args.action in ('preflight', 'edt-watch') else 1

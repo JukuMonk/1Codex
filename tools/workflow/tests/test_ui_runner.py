@@ -33,7 +33,10 @@ class UiRunnerTests(unittest.TestCase):
                     Path(data['journal']).write_text('ОШИБКА controlled' if failure=='scenario' else 'OK',encoding='utf-8')
                     return manager
                 return client
-            with patch.object(ui_test,'port_available'), patch.object(ui_test,'manager_outdated',return_value=False), \
+            epf = work/'ТестUIМенеджер.epf'
+            from contextlib import nullcontext
+            with patch.object(ui_test,'port_available'), patch.object(ui_test,'build_manager',return_value=(epf,ui_test.test_manager.file_hash(epf))), \
+                 patch.object(ui_test.test_manager,'observe',return_value=nullcontext({'status':'no-confirmation-needed'})), \
                  patch.object(ui_test.subprocess,'Popen',side_effect=launch), patch.object(ui_test.time,'sleep'), \
                  patch.object(ui_test,'capture',return_value=(False,'headless')):
                 if failure=='start':
