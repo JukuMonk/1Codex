@@ -17,7 +17,7 @@
 va_epf — путь к vanessa-automation-single.epf (скачивается с github.com/Pr-Mex/vanessa-automation, релиз
 «single»; в проект не кладётся). Собирает VAParams.json (плоский формат, ключи — как в tools/JSON
 репозитория VA), запускает менеджер тестирования:
-  1cv8 ENTERPRISE /F<база> /TESTMANAGER /Execute <epf> /C"StartFeaturePlayer;VAParams=<json>"
+  1cv8 ENTERPRISE /F<новая пустая техническая ИБ> /TESTMANAGER /Execute <epf> /C"StartFeaturePlayer;VAParams=<json>"
 Vanessa сама стартует тестируемый клиент (первый шаг сценария — «Дано Я открыл новый сеанс TestClient или
 подключил уже существующий»). Итог — JUnit (сценарии/ошибки), лог ошибок, снимки при ошибке — в <work>/va_out.
 Код возврата: 0 — все сценарии прошли. Подробно — knowledge/testing.md §9, кейс 072.
@@ -31,6 +31,12 @@ import shutil
 import subprocess
 import sys
 import time
+import tempfile
+from pathlib import Path
+from contextlib import ExitStack
+import test_manager
+from workflow.ui_session import ProjectLock, stop_owned
+from workflow.resource_lock import base_lease
 
 sys.stdout.reconfigure(encoding='utf-8')
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -159,16 +165,41 @@ def main():
         del args[i:i + 2]
     if len(args) < 2:
         sys.exit(__doc__)
-    cfg = json.load(io.open(args[0], encoding='utf-8-sig'))
+    profile = Path(args[0]).resolve()
+    cfg = json.loads(profile.read_text(encoding='utf-8-sig'))
+    for key in ('v8','work','va_epf','va_ib','test_ib','production_ib'):
+        if cfg.get(key):
+            cfg[key] = str((profile.parent/cfg[key]).resolve())
     features = os.path.abspath(args[1])
     tag = args[2] if len(args) > 2 else ''
     epf = cfg.get('va_epf')
     if not epf or not os.path.exists(epf):
         sys.exit('В platform.json нет va_epf (путь к vanessa-automation-single.epf) или файла нет: %s' % epf)
     w = cfg['work']
-    # тестовая база platform.py (work\ib) или другая файловая база — «va_ib» (например, копия рабочей для сдачи)
-    ib = cfg.get('va_ib') or os.path.join(w, 'ib')
-    out = os.path.join(w, 'va_out')
+    ib = Path(cfg.get('va_ib') or cfg.get('test_ib') or Path(w)/'ib').resolve()
+    if not (ib/'1Cv8.1CD').is_file() or str(ib) == cfg.get('production_ib'):
+        raise ValueError('Vanessa requires a separate TestClient file base')
+    port = int(cfg.get('va_port', 48000))
+    import ui_test
+    with ProjectLock(Path(w)/'va-run-lock'), ProjectLock(Path(tempfile.gettempdir())/'1codex-ui-ports'/str(port)), base_lease(w,ib):
+        ui_test.port_available(port)
+        with test_manager.locked_epf(epf, cfg.get('va_epf_sha256')) as (epf, sha):
+            trusted = bool(cfg.get('va_epf_sha256')) or sha in test_manager.VANESSA_SINGLE_SHA256
+            return run_features(cfg, str(ib), epf, trusted, features, tag, video, shots)
+
+
+def run_features(cfg, ib, epf, trusted, features, tag, video, shots):
+    w = cfg['work']
+    root = Path(w).resolve()
+    output = root/'va_out'
+    if output.resolve() != output or output.is_symlink() or output.is_junction():
+        raise ValueError('Unsafe Vanessa output path')
+    if any(path and output.is_relative_to(Path(path).resolve()) for path in (ib, cfg.get('production_ib'))):
+        raise ValueError('Vanessa output must be outside the TestClient and production IB')
+    for path in (ib, cfg.get('production_ib'), epf, features):
+        if path and Path(path).resolve().is_relative_to(output):
+            raise ValueError('Vanessa input lies inside its output folder')
+    out = str(output)
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
     usr = cfg.get('test_usr', 'Администратор')
@@ -212,31 +243,42 @@ def main():
     pj = os.path.join(out, 'VAParams.json')
     io.open(pj, 'w', encoding='utf-8').write(json.dumps(params, ensure_ascii=False, indent=1))
 
-    # клиенты только тестовой базы: занятый порт / висящий менеджер ломают запуск
-    stop = ("Get-CimInstance Win32_Process -Filter \"Name='1cv8.exe' or Name='1cv8c.exe'\" | Where-Object "
-            "{ $_.CommandLine -like '*%s*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" % ib)
-    subprocess.run(['powershell', '-NoProfile', '-Command', stop], capture_output=True)
-    cmd = '"%s" ENTERPRISE /F"%s"%s /DisableStartupDialogs /DisableStartupMessages /TESTMANAGER /Execute "%s" ' \
-          '/C"StartFeaturePlayer;VAParams=%s"' % (cfg['v8'], ib, cred, epf, pj)
+    manager = test_manager.empty_manager(cfg['v8'], Path(out)/'manager-ib')
+    cmd = [cfg['v8'], 'ENTERPRISE', '/F', str(manager), '/DisableStartupDialogs', '/DisableStartupMessages',
+           '/TESTMANAGER', '/Execute', str(epf), '/C', 'StartFeaturePlayer;VAParams='+pj]
     t0 = time.time()
     before = thin_pids()
-    p = subprocess.Popen(cmd)
-    rec = start_video(cfg, video, p, before) if video else None
-    if shots:
-        import window_shots
-        shutil.rmtree(shots, ignore_errors=True)
-        shooter = window_shots.start(shots, lambda: thin_pids() - before, lambda: p.poll() is None)
-    if rec and cfg.get('va_window') == 'os':
-        arrange_windows(p.pid, before, p)
-    try:
-        p.wait(timeout=int(cfg.get('va_timeout', 1800)))
-    except subprocess.TimeoutExpired:
-        print('таймаут: менеджер тестирования не завершился (диалог? см. снимок screens)')
-    stop_video(rec, video)
+    with ExitStack() as stack:
+        p = subprocess.Popen(cmd)
+        stack.callback(stop_owned, [p])
+        # Vanessa spawns the client later. Closing the job reaps this tree even on timeout.
+        import win32job
+        job = win32job.CreateJobObject(None, '')
+        stack.callback(job.Close)
+        info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+        info['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
+        win32job.AssignProcessToJobObject(job, int(p._handle))
+        prompt = stack.enter_context(test_manager.observe(p, epf, trusted, Path(out)/'manager-start.json'))
+        rec = start_video(cfg, video, p, before) if video else None
+        stack.callback(stop_video, rec, video)
+        if shots:
+            import window_shots
+            shutil.rmtree(shots, ignore_errors=True)
+            shooter = window_shots.start(shots, lambda: thin_pids() - before, lambda: p.poll() is None)
+        if rec and cfg.get('va_window') == 'os':
+            arrange_windows(p.pid, before, p)
+        try:
+            manager_code = p.wait(timeout=int(cfg.get('va_timeout', 1800)))
+        except subprocess.TimeoutExpired:
+            print('Таймаут менеджера. См. manager-start.json и журнал Vanessa.')
+            return 2
+    if manager_code or prompt['status'] in ('unrecognized-security-dialog', 'dialog-observer-failed'):
+        print('TestManager:', prompt['status'], 'exit:', manager_code)
+        return 2
     if shots:
         shooter.join(10)
         print('снимки окон клиента: %d в %s' % (len(glob.glob(os.path.join(shots, '*.png'))), shots))
-    subprocess.run(['powershell', '-NoProfile', '-Command', stop], capture_output=True)
     print('Vanessa: %.1f мин' % ((time.time() - t0) / 60))
 
     # Прошло — только если прошли ВСЕ фичи: раньше итог брался по последней, и прогон

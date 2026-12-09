@@ -35,6 +35,9 @@ from workflow.resource_lock import base_lease
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import designer_lib as dl  # noqa: E402
+import test_manager
+from workflow.verification import SignedStore
+from workflow.source_guard import fingerprint, manifest
 
 НАБОР = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 МЕНЕДЖЕР = os.path.join(НАБОР, 'reference', 'testing-ui', 'ТестUIМенеджер')
@@ -71,6 +74,27 @@ def steps(scenario):
         return sum(1 for с in f if с.strip() and not с.lstrip().startswith('#'))
 
 
+def build_manager(work, artifacts, manager, v8d, ib, user, pwd):
+    epf = work/'ТестUIМенеджер.epf'
+    receipt = SignedStore(work, 'ui-manager.json')
+    source = fingerprint(manifest(Path(manager)))
+    platform = test_manager.file_hash(v8d)
+    record = receipt.read()
+    if (epf.is_file() and record.get('source') == source and record.get('platform') == platform
+            and test_manager.file_hash(epf) == record.get('sha256')):
+        return epf, record['sha256']
+    pending = artifacts.root/'ТестUIМенеджер.epf'
+    code, log, _ = dl.build_epf(v8d, ib, str(Path(manager)/'ТестUIМенеджер.xml'), str(pending),
+        str(artifacts.root/'build.log'), user=user, pwd=pwd)
+    if (code or not pending.is_file() or source != fingerprint(manifest(Path(manager)))
+            or re.search(r'\b(?:Ошибка|Error|Exception|Исключение)(?=\s|:|\()', log, re.I)):
+        raise RuntimeError('Test manager build failed; see build.log')
+    sha = test_manager.file_hash(pending)
+    os.replace(pending, epf)
+    receipt.write({'source': source, 'platform': platform, 'sha256': sha})
+    return epf, sha
+
+
 def run(scenario, ib, v8, user='', pwd='', work=None, port=48133, printwindow=False, manager=МЕНЕДЖЕР):
     scenario = str(Path(scenario).resolve())
     if not Path(scenario).is_file() or steps(scenario) == 0:
@@ -87,14 +111,8 @@ def run(scenario, ib, v8, user='', pwd='', work=None, port=48133, printwindow=Fa
         artifacts = RunArtifacts(work, str(Path(ib).resolve()), port, 'functional')
         v8c, v8d = str(Path(v8)/'1cv8c.exe'), str(Path(v8)/'1cv8.exe')
         try:
-            epf = work/'ТестUIМенеджер.epf'
-            if manager_outdated(str(epf), manager):
-                pending = artifacts.root/'ТестUIМенеджер.epf'
-                code, log, _ = dl.build_epf(v8d, ib, str(Path(manager)/'ТестUIМенеджер.xml'), str(pending),
-                    str(artifacts.root/'build.log'), user=user, pwd=pwd)
-                if code or not pending.is_file() or re.search(r'\b(?:Ошибка|Error|Exception|Исключение)(?=\s|:|\()', log, re.I):
-                    raise RuntimeError('Test manager build failed; see build.log')
-                os.replace(pending, epf)
+            epf, sha = build_manager(work, artifacts, manager, v8d, ib, user, pwd)
+            epf, _ = locks.enter_context(test_manager.locked_epf(epf, sha))
             cred = ' /N"%s" /P"%s"' % (user, pwd) if user else ''
             command = '"%s" ENTERPRISE /F"%s"%s /DisableStartupMessages' % (v8c, ib, cred)
             client = subprocess.Popen(command + ' /TESTCLIENT -TPort %d' % port)
@@ -103,6 +121,7 @@ def run(scenario, ib, v8, user='', pwd='', work=None, port=48133, printwindow=Fa
             manager_process = subprocess.Popen(command + ' /TESTMANAGER /Execute "%s" /C "%s;%s;%d"' %
                 (epf, scenario, artifacts.journal, port))
             owned.append(manager_process)
+            prompt = locks.enter_context(test_manager.observe(manager_process, epf, True, artifacts.root/'manager-start.json'))
             artifacts.manifest['owned_pids'] = [p.pid for p in owned]
             artifacts.save()
             until = time.monotonic() + max(300, СЕКУНД_НА_ШАГ * steps(scenario))
@@ -127,6 +146,9 @@ def run(scenario, ib, v8, user='', pwd='', work=None, port=48133, printwindow=Fa
                 log = artifacts.journal.read_text(encoding='utf-8-sig')
                 result = 1 if 'ОШИБКА' in log else (0 if log.strip() else 2)
                 print(log)
+            if prompt['status'] in ('unrecognized-security-dialog', 'dialog-observer-failed'):
+                print('TestManager:', prompt['status'])
+                result = 2
             return result
         finally:
             stop_owned(owned)

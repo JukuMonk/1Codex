@@ -3404,6 +3404,38 @@
           "sha256": "705c5e6ef09fa5ee914c4d3f121fbbb7e5913c33a2ad9984196da36144188233"
         }
       ]
+    },
+    {
+      "id": "117",
+      "slug": "extension-parent-load",
+      "topic": "Загрузка расширения",
+      "symptom": "Нельзя добавлять объекты метаданных без загрузки родительского объекта; XDTO при чтении Form.xml заимствованной формы; выборочное объединение CFE",
+      "format": "designer",
+      "platform_build": "8.3.27.2325",
+      "compatibility_mode": "Version8_3_27",
+      "platform_mentions": [
+        "8.3.27.2325"
+      ],
+      "configuration_kind": "extension",
+      "client": null,
+      "applies_to": "Файловая ИБ, формат 2.20. Требование владельца и сохранность заимствованной формы при выборочном объединении проверены на стенде. Причина ошибки формы в базе разработчика неизвестна.",
+      "confidence": "HIGH",
+      "verification_status": "historical-evidence",
+      "verified_at": "2026-12-08",
+      "regression_tests": [
+        "tools/workflow/tests/test_failed_tests.py"
+      ],
+      "supersedes": [],
+      "evidence": [
+        {
+          "path": "cases/117-extension-parent-load/task.md",
+          "sha256": "0582852c72282170ed8a4ec9d02d273368b2d2ed57b783b7f44f6f7eab11f32b"
+        },
+        {
+          "path": "cases/117-extension-parent-load/lessons.md",
+          "sha256": "479c8ed15a8798c29239b596bc035ed1e7ccc8e8d5fcf12696edd1bb9341fabd"
+        }
+      ]
     }
   ]
 }
